@@ -13,6 +13,7 @@ import numpy as np
 import pygame as pg
 
 from src.model.checkpoints import train_checkpoints
+from src.model.environment import DELTAS, Tile
 from src.ui import theme
 from src.ui.dashboard import Dashboard
 
@@ -92,6 +93,53 @@ class DashboardTests(unittest.TestCase):
             dashboard.display.close()
             pg.quit()
 
+    def test_theme_toggle_switches_colours_and_back(self):
+        dashboard = Dashboard(self.output.name)
+        try:
+            dashboard.draw()
+            light = theme.BACKGROUND
+            button = next(rect for rect, action in dashboard.buttons if action == "theme")
+            self.assertLessEqual(button.right, dashboard.window.get_width() - theme.MARGIN)
+            dashboard.handle_click(button.center)
+            self.assertTrue(theme.DARK_MODE)
+            self.assertNotEqual(theme.BACKGROUND, light)
+            dashboard.adventure = True
+            dashboard.action("play")
+            dashboard.advance(1)
+            dashboard.draw()
+            self.assertEqual(dashboard.window.get_at((2, 2)), pg.Color(theme.BACKGROUND))
+            dashboard.handle_event(pg.event.Event(pg.KEYDOWN, key=pg.K_d))
+            self.assertFalse(theme.DARK_MODE)
+            self.assertEqual(theme.BACKGROUND, light)
+        finally:
+            theme.apply(False)
+            dashboard.display.close()
+            pg.quit()
+
+    def test_rule_tiles_join_neighbouring_terrain(self):
+        dashboard = Dashboard(self.output.name, checkpoint=100)
+        try:
+            env = dashboard.session.env
+            for state in range(env.observation_space.n):
+                tile = env.tile(state)
+                if tile not in (Tile.WATER, Tile.WALL):
+                    continue
+                row, col = env.position(state)
+                mask = dashboard.rule_mask(state)
+                for bit, (dr, dc) in enumerate(DELTAS):
+                    r, c = row + dr, col + dc
+                    inside = 0 <= r < env.rows and 0 <= c < env.cols
+                    same = not inside or env.layout[r][c] == tile
+                    self.assertEqual(bool(mask & (1 << bit)), same)
+            dashboard.adventure = True
+            dashboard.draw()
+            for name in ("water", "wall"):
+                for mask in range(16):
+                    self.assertIn(f"{name}:{mask}", dashboard.sprites)
+        finally:
+            dashboard.display.close()
+            pg.quit()
+
     def test_adventure_preserves_playback_and_shows_path_above_sprites(self):
         dashboard = Dashboard(self.output.name, checkpoint=100)
         try:
@@ -116,7 +164,7 @@ class DashboardTests(unittest.TestCase):
                 start, following = dashboard.watch["path"][:2]
                 a, b = dashboard.coords(start), dashboard.coords(following)
                 midpoint = ((a[0] + b[0]) // 2, (a[1] + b[1]) // 2)
-                self.assertEqual(dashboard.window.get_at(midpoint), pg.Color("#ffe6a3"))
+                self.assertEqual(dashboard.window.get_at(midpoint), pg.Color(theme.ROUTE))
                 dashboard.handle_click(dashboard.coords(23))
                 self.assertEqual(dashboard.selected, 23)
                 self.assertEqual(dashboard.detail, "tile")

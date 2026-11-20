@@ -4,6 +4,7 @@ Layout and clicks use logical window coordinates. display.py renders text at
 the physical pixel density of the current display, including Retina screens.
 """
 
+import math
 import time
 from pathlib import Path
 
@@ -15,6 +16,9 @@ from ..model.environment import ACTION_NAMES, DELTAS, Tile
 from ..model.learning import Config
 from . import theme
 from .display import Display, TextLabel
+
+# Terrain drawn with rule tiles so neighbouring cells join seamlessly.
+RULE_TILES = (Tile.WATER, Tile.WALL)
 
 
 class Dashboard:
@@ -103,13 +107,14 @@ class Dashboard:
         x,
         y,
         size=14,
-        color=theme.TEXT,
+        color=None,
         bold=False,
         mono=False,
         center=False,
         max_width=None,
     ):
         """Measure in window coordinates; defer rasterization until presentation."""
+        color = color or theme.TEXT  # resolved per call so the colour mode can change
         font = self.font(size, bold, mono)
         label = str(value)
         if max_width is not None and font.size(label)[0] > max_width:
@@ -150,7 +155,8 @@ class Dashboard:
             self.board.y + row * self.cell_size + self.cell_size // 2,
         )
 
-    def arrow(self, center, action, color=theme.MUTED):
+    def arrow(self, center, action, color=None):
+        color = color or theme.MUTED
         x, y = center
         dy, dx = DELTAS[action]
         tip = (x + dx * 9, y + dy * 9)
@@ -192,6 +198,28 @@ class Dashboard:
         x = theme.MARGIN
         for label, action, active in controls:
             x = self.button(label, x, action, active)
+        self.draw_theme_toggle()
+
+    def draw_theme_toggle(self):
+        """Square moon/sun button at the top right: moon switches to dark, sun back to light."""
+        width = self.window.get_width()
+        rect = pg.Rect(width - theme.MARGIN - 34, 100, 34, 34)
+        color = theme.BUTTON_HOVER if rect.collidepoint(pg.mouse.get_pos()) else theme.BUTTON
+        pg.draw.rect(self.window, color, rect, border_radius=4)
+        pg.draw.rect(self.window, theme.BORDER, rect, 1, border_radius=4)
+        cx, cy = rect.center
+        if theme.DARK_MODE:
+            pg.draw.circle(self.window, theme.YELLOW, (cx, cy), 5)
+            for index in range(8):
+                angle = index * math.pi / 4
+                dx, dy = math.cos(angle), math.sin(angle)
+                start = (cx + dx * 8, cy + dy * 8)
+                end = (cx + dx * 11, cy + dy * 11)
+                pg.draw.line(self.window, theme.YELLOW, start, end, 2)
+        else:
+            pg.draw.circle(self.window, theme.TEXT, (cx, cy), 9)
+            pg.draw.circle(self.window, color, (cx + 5, cy - 4), 8)
+        self.buttons.append((rect, "theme"))
 
     def draw_q_values(self, state, rect):
         pg.draw.line(self.window, theme.BORDER, rect.topleft, rect.bottomright)
@@ -222,12 +250,34 @@ class Dashboard:
             directory = Path(__file__).resolve().parents[2] / "assets" / "sprites"
             for name in (*[tile.name.lower() for tile in Tile], "player"):
                 self.sprites[name] = pg.image.load(str(directory / f"{name}.png"))
+            # Rule tiles: a 4 x 4 sheet per terrain, indexed by the neighbour mask.
+            for tile in RULE_TILES:
+                sheet = pg.image.load(str(directory / f"{tile.name.lower()}_rules.png"))
+                size = sheet.get_width() // 4
+                for mask in range(16):
+                    area = pg.Rect(mask % 4 * size, mask // 4 * size, size, size)
+                    self.sprites[f"{tile.name.lower()}:{mask}"] = sheet.subsurface(area).copy()
         if self.sprite_size != self.cell_size:
             self.scaled_sprites = {
                 name: pg.transform.scale(sprite, (self.cell_size, self.cell_size))
                 for name, sprite in self.sprites.items()
             }
             self.sprite_size = self.cell_size
+
+    def rule_mask(self, state):
+        """Neighbour mask for rule tiles: N=1, E=2, S=4, W=8 when that side has the same terrain.
+
+        Cells outside the grid count as the same terrain, so tiles continue past the border.
+        """
+        env = self.session.env
+        tile = env.tile(state)
+        row, col = env.position(state)
+        mask = 0
+        for bit, (dr, dc) in enumerate(DELTAS):
+            r, c = row + dr, col + dc
+            if not (0 <= r < env.rows and 0 <= c < env.cols) or env.layout[r][c] == tile:
+                mask |= 1 << bit
+        return mask
 
     def draw_tile(self, state, max_visits):
         tile = self.session.env.tile(state)
@@ -236,7 +286,10 @@ class Dashboard:
         rect.center = center
         if self.adventure:
             self.window.blit(self.scaled_sprites["empty"], rect)
-            if tile != Tile.EMPTY:
+            if tile in RULE_TILES:
+                name = f"{tile.name.lower()}:{self.rule_mask(state)}"
+                self.window.blit(self.scaled_sprites[name], rect)
+            elif tile != Tile.EMPTY:
                 self.window.blit(self.scaled_sprites[tile.name.lower()], rect)
             if state == self.selected:
                 pg.draw.rect(self.window, theme.BLUE, rect.inflate(-2, -2), 2)
@@ -298,11 +351,11 @@ class Dashboard:
         if (self.view == 0 or self.adventure) and len(trail) > 1:
             points = [self.coords(s) for s in trail]
             if self.adventure:
-                # Outline the route so it stays visible on every sprite's palette.
-                pg.draw.lines(self.window, theme.TEXT, False, points, 5)
-                pg.draw.lines(self.window, "#ffe6a3", False, points, 3)
+                self.draw_route(trail, points)
             else:
-                pg.draw.lines(self.window, theme.TRAIL, False, points, 2)
+                pg.draw.lines(self.window, theme.TRAIL, False, points, 3)
+                for point in points[1:-1]:
+                    pg.draw.circle(self.window, theme.TRAIL, point, 3)
         x, y = self.coords(current)
         if self.adventure:
             player = self.scaled_sprites["player"]
@@ -320,6 +373,23 @@ class Dashboard:
             self.world_panel.bottom - 22,
             color=theme.MUTED,
         )
+
+    def draw_route(self, trail, points):
+        """Bold route for the sprite view: tinted tiles, outlined line and a dot per step."""
+        tint = pg.Surface((self.cell_size, self.cell_size), pg.SRCALPHA)
+        tint.fill(theme.ROUTE_TILE)
+        for state in dict.fromkeys(trail):
+            rect = pg.Rect(0, 0, self.cell_size, self.cell_size)
+            rect.center = self.coords(state)
+            self.window.blit(tint, rect)
+        width = max(4, self.cell_size // 11)
+        outline = width + 4
+        pg.draw.lines(self.window, theme.ROUTE_OUTLINE, False, points, outline)
+        for point in points:
+            pg.draw.circle(self.window, theme.ROUTE_OUTLINE, point, outline // 2 + 3)
+        pg.draw.lines(self.window, theme.ROUTE, False, points, width)
+        for point in points:
+            pg.draw.circle(self.window, theme.ROUTE, point, width // 2 + 3)
 
     def draw_table(self):
         self.panel(self.world_panel, "Q-table / Scroll to inspect all states")
@@ -614,6 +684,8 @@ class Dashboard:
             self.view = (self.view + 1) % len(theme.VIEWS)
         elif action == "adventure":
             self.adventure = not self.adventure
+        elif action == "theme":
+            theme.apply(not theme.DARK_MODE)
         elif action == "speed":
             self.speed = (self.speed + 1) % len(theme.SPEEDS)
         elif action == "mode":
@@ -658,6 +730,7 @@ class Dashboard:
                 pg.K_q: "view",
                 pg.K_r: "restart",
                 pg.K_a: "adventure",
+                pg.K_d: "theme",
             }
             if event.key == pg.K_ESCAPE:
                 self.alive = False
